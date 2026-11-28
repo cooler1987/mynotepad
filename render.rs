@@ -511,6 +511,9 @@ pub fn paint_outline_panel(
         let clip = CreateRectRgn(left + 1, OUTLINE_HEADER_H, right, bottom);
         SelectClipRgn(mem_dc, clip);
         let sel_br = CreateSolidBrush(theme.outline_sel_bg);
+        let bar_br = CreateSolidBrush(theme.h1_fg);
+        let cur_line = state.doc.line_of_byte(state.doc.primary().head);
+        let active_idx = state.outline.active_node_index(cur_line, &vis).or(state.outline.selected_idx);
         let max_rows = ((bottom - OUTLINE_HEADER_H) / OUTLINE_ROW_H + 1) as usize;
 
         for r in 0..max_rows {
@@ -521,9 +524,11 @@ pub fn paint_outline_panel(
             let node_idx = vis[vidx];
             let node = &state.outline.nodes[node_idx];
             let y = OUTLINE_HEADER_H + (r as i32) * OUTLINE_ROW_H;
-            if state.outline.selected_idx == Some(node_idx) {
+            if active_idx == Some(node_idx) {
                 let s_rc = RECT { left: left + 2, top: y + 1, right: right - 2, bottom: y + OUTLINE_ROW_H - 1 };
                 FillRect(mem_dc, &s_rc, sel_br);
+                let b_rc = RECT { left: left + 2, top: y + 3, right: left + 5, bottom: y + OUTLINE_ROW_H - 3 };
+                FillRect(mem_dc, &b_rc, bar_br);
             }
 
             let indent = 10 + (node.level.saturating_sub(1) as i32) * 14;
@@ -552,6 +557,7 @@ pub fn paint_outline_panel(
         }
 
         DeleteObject(sel_br as _);
+        DeleteObject(bar_br as _);
         SelectClipRgn(mem_dc, null_mut());
         DeleteObject(clip as _);
     }
