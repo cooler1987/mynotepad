@@ -227,6 +227,20 @@ pub fn is_image_ext(path_or_name: &str) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico")
 }
 
+pub fn is_text_or_code_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "md" | "markdown" | "mdown" | "mkd" | "log" | "json" | "jsonc"
+            | "xml" | "html" | "htm" | "py" | "pyw" | "c" | "cc" | "cpp" | "cxx"
+            | "h" | "hpp" | "rs" | "go" | "java" | "js" | "jsx" | "ts" | "tsx"
+            | "mjs" | "sh" | "bash" | "bat" | "cmd" | "ps1" | "ini" | "toml"
+            | "cfg" | "conf" | "yaml" | "yml" | "csv"
+    )
+}
+
 pub fn copy_to_portable_files_dir(src: &Path) -> Result<String, String> {
     let files_dir = exe_dir().join("files");
     fs::create_dir_all(&files_dir).map_err(|e| format!("创建附件目录 files 失败: {}", e))?;
@@ -1186,6 +1200,114 @@ impl Document {
         self.apply_edits(vec![(s, e, full)], Some(vec![Cursor { anchor, head }]));
     }
 
+    pub fn next_ordered_num_at_caret(&self) -> usize {
+        let cur_line = self.line_of_byte(self.primary().head);
+        let check = |l: usize| -> Option<usize> {
+            let t = self.line_str(l).trim_start();
+            let b = t.as_bytes();
+            let mut d = 0usize;
+            while d < b.len() && b[d].is_ascii_digit() && d < 9 {
+                d += 1;
+            }
+            if d > 0 && b.get(d).is_some_and(|&c| c == b'.' || c == b')') && b.get(d + 1) == Some(&b' ') {
+                return t[..d].parse::<usize>().ok();
+            }
+            None
+        };
+        if let Some(n) = check(cur_line) {
+            return n + 1;
+        }
+        if self.line_str(cur_line).trim().is_empty() && cur_line > 0 {
+            if let Some(n) = check(cur_line - 1) {
+                return n + 1;
+            }
+        }
+        1
+    }
+
+    pub fn insert_smart_newline(&mut self) {
+        if self.cursors.len() > 1 || self.primary().has_selection() {
+            self.insert_text("\n");
+            return;
+        }
+        let pos = self.primary().head;
+        let line = self.line_of_byte(pos);
+        let (ls, le) = self.line_bounds(line);
+        let before = &self.text[ls..pos];
+        let after = &self.text[pos..le];
+
+        let indent_len = before.len() - before.trim_start_matches([' ', '\t']).len();
+        let indent = &before[..indent_len];
+        let rest = &before[indent_len..];
+        let in_normal_md = self.lang == Lang::Markdown
+            && matches!(self.line_states.get(line).copied(), Some(LineState::Normal));
+
+        if in_normal_md {
+            let rb = rest.as_bytes();
+            // 1. 任务列表 (- [ ] / - [x] / * [ ] / + [ ])
+            if rb.len() >= 5
+                && matches!(rb[0], b'-' | b'*' | b'+')
+                && rb[1] == b' '
+                && matches!(&rest[2..5], "[ ]" | "[x]" | "[X]")
+                && (rb.len() == 5 || rb[5] == b' ')
+            {
+                let mlen = if rb.len() >= 6 { 6 } else { 5 };
+                if rest[mlen..].trim().is_empty() && after.trim().is_empty() {
+                    self.apply_edits(vec![(ls, le, String::new())], Some(vec![Cursor::collapsed(ls)]));
+                } else {
+                    let ins = format!("\n{}{} [ ] ", indent, &rest[..1]);
+                    self.insert_text(&ins);
+                }
+                return;
+            }
+            // 2. 无序列表 (- / * / + )
+            if rb.len() >= 2 && matches!(rb[0], b'-' | b'*' | b'+') && rb[1] == b' ' {
+                if rest[2..].trim().is_empty() && after.trim().is_empty() {
+                    self.apply_edits(vec![(ls, le, String::new())], Some(vec![Cursor::collapsed(ls)]));
+                } else {
+                    let ins = format!("\n{}{} ", indent, &rest[..1]);
+                    self.insert_text(&ins);
+                }
+                return;
+            }
+            // 3. 有序列表 (1. / 1) )
+            let mut d = 0usize;
+            while d < rb.len() && rb[d].is_ascii_digit() && d < 9 {
+                d += 1;
+            }
+            if d > 0 && rb.get(d).is_some_and(|&c| c == b'.' || c == b')') && rb.get(d + 1) == Some(&b' ') {
+                let mlen = d + 2;
+                if rest[mlen..].trim().is_empty() && after.trim().is_empty() {
+                    self.apply_edits(vec![(ls, le, String::new())], Some(vec![Cursor::collapsed(ls)]));
+                } else {
+                    let num = rest[..d].parse::<usize>().unwrap_or(1);
+                    let sep = rb[d] as char;
+                    let ins = format!("\n{}{}{} ", indent, num + 1, sep);
+                    self.insert_text(&ins);
+                }
+                return;
+            }
+            // 4. 引用块 (> )
+            if rest.starts_with("> ") || rest == ">" {
+                let mlen = if rest.starts_with("> ") { 2 } else { 1 };
+                if rest[mlen..].trim().is_empty() && after.trim().is_empty() {
+                    self.apply_edits(vec![(ls, le, String::new())], Some(vec![Cursor::collapsed(ls)]));
+                } else {
+                    let ins = format!("\n{}> ", indent);
+                    self.insert_text(&ins);
+                }
+                return;
+            }
+        }
+
+        if !indent.is_empty() {
+            let ins = format!("\n{}", indent);
+            self.insert_text(&ins);
+        } else {
+            self.insert_text("\n");
+        }
+    }
+
     pub fn set_content(
         &mut self,
         text: String,
@@ -1729,6 +1851,7 @@ pub struct SearchState {
     pub matches: Vec<(usize, usize)>,
     pub current_idx: Option<usize>,
     pub last_error: Option<String>,
+    pub pending: bool,
 }
 
 impl SearchState {
@@ -1744,6 +1867,7 @@ impl SearchState {
             matches: Vec::new(),
             current_idx: None,
             last_error: None,
+            pending: false,
         }
     }
 
@@ -2655,5 +2779,22 @@ impl OutlineState {
             }
         }
         self.scroll_row = 0;
+    }
+
+    pub fn active_node_index(&self, cur_line: usize, vis: &[usize]) -> Option<usize> {
+        if self.nodes.is_empty() || vis.is_empty() {
+            return None;
+        }
+        let raw = self.nodes.partition_point(|n| n.line <= cur_line);
+        if raw == 0 {
+            return None;
+        }
+        let target_idx = raw - 1;
+        let vp = vis.partition_point(|&v| v <= target_idx);
+        if vp > 0 {
+            Some(vis[vp - 1])
+        } else {
+            None
+        }
     }
 }
