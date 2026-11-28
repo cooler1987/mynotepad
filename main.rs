@@ -407,8 +407,9 @@ unsafe extern "system" fn edit_box_subclass(hwnd: HWND, msg: u32, wp: usize, lp:
             st.hide_find_panel();
             return 0;
         }
-        if wp == VK_RETURN as usize {
+if wp == VK_RETURN as usize {
             let forward = !is_key_down(VK_SHIFT);
+            st.flush_pending_search();
             if st.search.matches.is_empty() && !st.search.query.is_empty() {
                 st.refresh_search_ui();
             }
@@ -428,6 +429,9 @@ unsafe extern "system" fn edit_box_subclass(hwnd: HWND, msg: u32, wp: usize, lp:
     let prev: WNDPROC = std::mem::transmute(orig);
     CallWindowProcW(prev, hwnd, msg, wp, lp)
 }
+
+pub const IDT_SEARCH_DEBOUNCE: usize = 1;
+const SEARCH_DEBOUNCE_MS: u32 = 150;
 
 unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let main_hwnd = GetParent(hwnd);
@@ -455,13 +459,30 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 SetBkColor(hdc, theme.bg);
                 return st.find_edit_brush as isize;
             }
+            WM_TIMER if wp == IDT_SEARCH_DEBOUNCE => {
+                KillTimer(hwnd, IDT_SEARCH_DEBOUNCE);
+                if st.search.pending {
+                    st.search.pending = false;
+                    st.refresh_search_ui();
+                }
+                return 0;
+            }
             WM_COMMAND => {
                 let id = lo_word(wp) as i32;
                 let code = hi_word(wp) as u32;
                 match id {
                     IDC_FIND_EDIT if code == EN_CHANGE as u32 => {
                         st.search.query = get_win_text(st.find_edit);
-                        st.refresh_search_ui();
+                        if st.search.query.is_empty() || st.doc.text.len() < 128 * 1024 {
+                            KillTimer(hwnd, IDT_SEARCH_DEBOUNCE);
+                            st.search.pending = false;
+                            st.refresh_search_ui();
+                        } else {
+                            st.search.pending = true;
+                            let w = to_wide("搜索中...");
+                            SetWindowTextW(st.lbl_count, w.as_ptr());
+                            SetTimer(hwnd, IDT_SEARCH_DEBOUNCE, SEARCH_DEBOUNCE_MS, None);
+                        }
                         return 0;
                     }
                     IDC_REPLACE_EDIT if code == EN_CHANGE as u32 => {
@@ -469,6 +490,8 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         return 0;
                     }
                     IDC_CHK_CASE | IDC_CHK_WORD | IDC_CHK_REGEX => {
+                        KillTimer(hwnd, IDT_SEARCH_DEBOUNCE);
+                        st.search.pending = false;
                         st.search.case_sensitive =
                             SendMessageW(st.chk_case, BM_GETCHECK as u32, 0, 0) == BST_CHECKED as isize;
                         st.search.whole_word =
@@ -479,6 +502,7 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         return 0;
                     }
                     IDC_BTN_NEXT | IDC_BTN_PREV => {
+                        st.flush_pending_search();
                         if st.search.matches.is_empty() && !st.search.query.is_empty() {
                             st.refresh_search_ui();
                         }
@@ -489,6 +513,7 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         return 0;
                     }
                     IDC_BTN_REPLACE => {
+                        st.flush_pending_search();
                         if let Some(idx) = st.search.current_idx {
                             if let Some(&(ms, me)) = st.search.matches.get(idx) {
                                 let rep = st.search.expand_single_replace(&st.doc, ms, me);
@@ -504,6 +529,7 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         return 0;
                     }
                     IDC_BTN_REPLACE_ALL => {
+                        st.flush_pending_search();
                         let edits = st.search.build_replace_all_edits(&st.doc.text);
                         if !edits.is_empty() {
                             st.doc.apply_edits(edits, None);
@@ -515,6 +541,8 @@ unsafe extern "system" fn find_panel_proc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         return 0;
                     }
                     IDC_BTN_CLOSE => {
+                        KillTimer(hwnd, IDT_SEARCH_DEBOUNCE);
+                        st.search.pending = false;
                         st.hide_find_panel();
                         return 0;
                     }
