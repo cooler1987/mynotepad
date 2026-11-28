@@ -21,6 +21,7 @@ use crate::{
     clipboard_copy, clipboard_paste, dialog_choose_font, dialog_open_attachment, dialog_open_file,
     dialog_save_file, shell_open_target, shell_reveal_attachment_dir, show_goto_dialog,
     CF_UNICODETEXT_ID, FIND_PANEL_H, FIND_PANEL_W, IDC_BTN_REPLACE, IDC_BTN_REPLACE_ALL,
+    IDT_SEARCH_DEBOUNCE,
     IDM_EDIT_COMMENT, IDM_EDIT_COPY, IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_EDIT_DEL_LINE,
     IDM_EDIT_DUP_LINE, IDM_EDIT_LOWER, IDM_EDIT_MOVE_DOWN, IDM_EDIT_MOVE_UP, IDM_EDIT_PASTE,
     IDM_EDIT_REDO, IDM_EDIT_SELECT_ALL, IDM_EDIT_UNDO, IDM_EDIT_UPPER, IDM_EOL_CRLF, IDM_EOL_LF,
@@ -558,6 +559,11 @@ impl AppState {
             }
         }
         self.update_scrollbars();
+        if self.cfg.outline_visible && self.cfg.outline_floating && !self.outline_hwnd.is_null() {
+            unsafe {
+                InvalidateRect(self.outline_hwnd, null(), 0);
+            }
+        }
     }
 
     pub fn center_caret_in_view(&mut self) {
@@ -847,7 +853,20 @@ impl AppState {
         }
     }
 
+    pub fn flush_pending_search(&mut self) {
+        if self.search.pending {
+            if !self.find_panel.is_null() {
+                unsafe {
+                    KillTimer(self.find_panel, IDT_SEARCH_DEBOUNCE);
+                }
+            }
+            self.search.pending = false;
+            self.refresh_search_ui();
+        }
+    }
+
     pub fn refresh_search_ui(&mut self) {
+        self.search.pending = false;
         let caret = self.doc.primary().head;
         self.search.recompute(&self.doc.text, caret);
         self.update_search_count_label();
@@ -1657,7 +1676,14 @@ pub fn handle_command(state: &mut AppState, id: usize) {
         IDM_MD_INS_H4 => { state.doc.insert_md_snippet("#### 标题", 5, 6, true); state.after_doc_edited(); state.invalidate(); }
         IDM_MD_INS_H5 => { state.doc.insert_md_snippet("##### 标题", 6, 6, true); state.after_doc_edited(); state.invalidate(); }
         IDM_MD_INS_BULLET => { state.doc.insert_md_snippet("- 列表项", 2, 9, true); state.after_doc_edited(); state.invalidate(); }
-        IDM_MD_INS_ORDERED => { state.doc.insert_md_snippet("1. 列表项", 3, 9, true); state.after_doc_edited(); state.invalidate(); }
+        IDM_MD_INS_ORDERED => {
+            let n = state.doc.next_ordered_num_at_caret();
+            let prefix = format!("{}. ", n);
+            let snip = format!("{}列表项", prefix);
+            state.doc.insert_md_snippet(&snip, prefix.len(), 9, true);
+            state.after_doc_edited();
+            state.invalidate();
+        }
         IDM_MD_INS_TASK => { state.doc.insert_md_snippet("- [ ] 任务项", 6, 9, true); state.after_doc_edited(); state.invalidate(); }
         IDM_MD_INS_QUOTE => { state.doc.insert_md_snippet("> 引用内容", 2, 12, true); state.after_doc_edited(); state.invalidate(); }
         IDM_MD_INS_CODE => { state.doc.insert_md_snippet("```\n\n```", 3, 0, true); state.after_doc_edited(); state.invalidate(); }
@@ -1678,6 +1704,7 @@ pub fn handle_command(state: &mut AppState, id: usize) {
         IDM_SEARCH_FIND => state.show_find_panel(false),
         IDM_SEARCH_REPLACE => state.show_find_panel(true),
         IDM_SEARCH_NEXT | IDM_SEARCH_PREV => {
+            state.flush_pending_search();
             if !state.search.query.is_empty() {
                 if state.search.matches.is_empty() {
                     state.refresh_search_ui();
@@ -2097,7 +2124,7 @@ pub unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp:
             }
             let code = wp as u32;
             if code == 0x0D {
-                st.doc.insert_text("\n");
+                st.doc.insert_smart_newline();
             } else if code == 0x09 {
                 st.doc.insert_text("\t");
             } else if code >= 0x20 {
@@ -2323,12 +2350,43 @@ pub unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp:
         }
         WM_DROPFILES => {
             let hdrop = wp as HDROP;
-            let mut buf = vec![0u16; 2048];
-            let len = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
+            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+            let mut paths = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let mut buf = vec![0u16; 2048];
+                let len = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+                if len > 0 {
+                    paths.push(PathBuf::from(from_wide_slice(&buf)));
+                }
+            }
             DragFinish(hdrop);
-            if len > 0 && st.confirm_discard() {
-                let p = PathBuf::from(from_wide_slice(&buf));
-                st.open_file_path(&p);
+            if !paths.is_empty() {
+                let force_attach = key_down(VK_SHIFT);
+                if !force_attach && paths.len() == 1 && is_text_or_code_file(&paths[0]) {
+                    if st.confirm_discard() {
+                        st.open_file_path(&paths[0]);
+                    }
+                } else {
+                    let mut snippets = Vec::new();
+                    for p in &paths {
+                        if p.is_file() {
+                            match copy_to_portable_files_dir(p) {
+                                Ok(name) => snippets.push(format_md_attachment_snippet(&name)),
+                                Err(err) => {
+                                    log_msg("ERROR", &err);
+                                    show_fatal_box("拖放插入附件失败", &err);
+                                }
+                            }
+                        }
+                    }
+                    if !snippets.is_empty() {
+                        let joined = snippets.join("\n");
+                        let len = joined.len();
+                        st.doc.insert_md_snippet(&joined, len, 0, false);
+                        st.after_doc_edited();
+                        st.invalidate();
+                    }
+                }
             }
             0
         }
